@@ -13,7 +13,11 @@ canvas{image-rendering:pixelated;max-width:100vw;max-height:100vh;object-fit:con
 <body>
 <canvas id="game"></canvas>
 <div id="ui"></div>
-<div id="controls">WASD/Arrows: Move | Space: Jump | Shift: Run | R: Reset | Gamepad Supported</div>
+<div id="controls">WASD/Arrows: Move | Space: Jump | Shift: Run | R: Reset | P/Esc: Pause | Gamepad Supported</div>
+<div id="pause-overlay" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.8);justify-content:center;align-items:center;flex-direction:column;z-index:100">
+  <div style="color:#00F0FF;font:bold 48px monospace;margin-bottom:20px">PAUSED</div>
+  <div style="color:#888;font:16px monospace">Press P or ESC to resume</div>
+</div>
 <script>
 // ============================================================================
 // 2D PLATFORMER CORE ENGINE - Phase 1 Complete Implementation (GROUNDING FIX APPLIED)
@@ -56,6 +60,22 @@ const CONFIG = {
     ZOOM_MAX: 2.0,
     ZOOM_SPEED: 0.02,
     SHAKE_DECAY: 0.9
+  },
+
+  COLLISION: {
+    GROUND_CHECK_INSET: 2,
+    GROUND_CHECK_DEPTH: 1,
+    SEPARATION_EPSILON: 0.001
+  },
+
+  PARTICLES: {
+    LAND_COUNT: 8,
+    LAND_SPEED: 3,
+    JUMP_COUNT: 5,
+    JUMP_SPEED: 2,
+    LIFETIME: 30,
+    GRAVITY: 0.15,
+    FRICTION: 0.95
   }
 };
 
@@ -89,7 +109,7 @@ class InputSystem {
     this.deadzone = 0.15;
 
     // Game keys that should prevent default browser behavior
-    this.gameKeys = new Set(['Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'KeyR']);
+    this.gameKeys = new Set(['Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'KeyR', 'KeyP', 'Escape']);
 
     // Bind keyboard events to document (works even without canvas focus)
     document.addEventListener('keydown', e => {
@@ -168,6 +188,11 @@ class InputSystem {
   consumeJumpBuffer() { this.jumpBufferCounter = 0; }
   runHeld() { return this.keys['ShiftLeft'] || this.keys['ShiftRight'] || (this.gamepadState.buttons[2] || false); }
   resetPressed() { return this.keys['KeyR'] && !this.prevKeys['KeyR']; }
+  pausePressed() {
+    const kbPause = (this.keys['KeyP'] && !this.prevKeys['KeyP']) || (this.keys['Escape'] && !this.prevKeys['Escape']);
+    const gpPause = (this.gamepadState.buttons[9] || false) && !((this.prevGamepadState.buttons && this.prevGamepadState.buttons[9]) || false);
+    return kbPause || gpPause;
+  }
 }
 
 // ============================================================================
@@ -251,8 +276,8 @@ class CollisionSystem {
       let box = new AABB(entity.position.x, entity.position.y, entity.width, entity.height);
       for (const tile of tilemap.getCollidingTiles(box)) {
         if (box.intersects(tile.aabb)) {
-          if (stepVel.x > 0) entity.position.x = tile.aabb.left - entity.width - 0.001;
-          else entity.position.x = tile.aabb.right + 0.001;
+          if (stepVel.x > 0) entity.position.x = tile.aabb.left - entity.width - CONFIG.COLLISION.SEPARATION_EPSILON;
+          else entity.position.x = tile.aabb.right + CONFIG.COLLISION.SEPARATION_EPSILON;
           entity.velocity.x = 0;
           result.hitWall = true;
         }
@@ -264,10 +289,10 @@ class CollisionSystem {
       for (const tile of tilemap.getCollidingTiles(box)) {
         if (box.intersects(tile.aabb)) {
           if (stepVel.y > 0) {
-            entity.position.y = tile.aabb.top - entity.height - 0.001;
+            entity.position.y = tile.aabb.top - entity.height - CONFIG.COLLISION.SEPARATION_EPSILON;
             result.groundedThisFrame = true;
           } else {
-            entity.position.y = tile.aabb.bottom + 0.001;
+            entity.position.y = tile.aabb.bottom + CONFIG.COLLISION.SEPARATION_EPSILON;
             result.hitCeiling = true;
           }
           entity.velocity.y = 0;
@@ -295,8 +320,12 @@ class Player {
     this.wasGrounded = false;
     this.jumps = 0;        // how many jumps you've used
     this.maxJumps = 3;     // triple jump (1 ground + 2 air)
-
+    this.camera = null;    // injected reference to camera (avoids global coupling)
+    this.onJump = null;    // callback for particle effects
+    this.onLand = null;    // callback for particle effects
   }
+
+  setCamera(camera) { this.camera = camera; }
 
   getAABB() { return new AABB(this.position.x, this.position.y, this.width, this.height); }
 
@@ -310,8 +339,10 @@ class Player {
   // Explicit pixel check for grounding to avoid collision precision errors
   checkGrounding(tilemap) {
       const box = this.getAABB();
-      // Check 1 pixel below the bottom of the player, inset by 2 pixels to ignore corners
-      const groundBox = new AABB(box.x + 2, box.bottom, box.w - 4, 1); 
+      const inset = CONFIG.COLLISION.GROUND_CHECK_INSET;
+      const depth = CONFIG.COLLISION.GROUND_CHECK_DEPTH;
+      // Check below the bottom of the player, inset to ignore corners
+      const groundBox = new AABB(box.x + inset, box.bottom, box.w - inset * 2, depth); 
 
       const nearbyTiles = tilemap.getCollidingTiles(groundBox);
 
@@ -376,7 +407,10 @@ class Player {
 
         input.consumeJumpBuffer();
 
-        if (typeof game !== 'undefined') game.camera.addShake(3);
+        // Use injected camera instead of global reference
+        if (this.camera) this.camera.addShake(3);
+        // Trigger jump particle effect
+        if (this.onJump) this.onJump(this.position.x + this.width / 2, this.position.y + this.height);
     }
 
 
@@ -391,6 +425,76 @@ class Player {
 
     // Death plane
     if (this.position.y > tilemap.height * CONFIG.TILE_SIZE + 200) this.reset();
+  }
+}
+
+// ============================================================================
+// PARTICLE SYSTEM - Visual feedback for jumps and landings
+// ============================================================================
+class Particle {
+  constructor(x, y, vx, vy, color, lifetime) {
+    this.x = x;
+    this.y = y;
+    this.vx = vx;
+    this.vy = vy;
+    this.color = color;
+    this.lifetime = lifetime;
+    this.maxLifetime = lifetime;
+    this.size = 3 + Math.random() * 3;
+  }
+
+  update(dt) {
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.vy += CONFIG.PARTICLES.GRAVITY * dt;
+    this.vx *= CONFIG.PARTICLES.FRICTION;
+    this.lifetime -= dt;
+    return this.lifetime > 0;
+  }
+
+  draw(ctx) {
+    const alpha = this.lifetime / this.maxLifetime;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x - this.size / 2, this.y - this.size / 2, this.size, this.size);
+    ctx.globalAlpha = 1;
+  }
+}
+
+class ParticleSystem {
+  constructor() {
+    this.particles = [];
+  }
+
+  emit(x, y, count, speed, color, direction = 'up') {
+    for (let i = 0; i < count; i++) {
+      const angle = direction === 'up'
+        ? -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 0.8
+        : Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 0.6;
+      const s = speed * (0.5 + Math.random() * 0.5);
+      const vx = Math.cos(angle) * s;
+      const vy = Math.sin(angle) * s;
+      this.particles.push(new Particle(x, y, vx, vy, color, CONFIG.PARTICLES.LIFETIME));
+    }
+  }
+
+  emitJump(x, y) {
+    this.emit(x, y, CONFIG.PARTICLES.JUMP_COUNT, CONFIG.PARTICLES.JUMP_SPEED, '#00F0FF', 'down');
+  }
+
+  emitLand(x, y, intensity) {
+    const count = Math.min(Math.floor(CONFIG.PARTICLES.LAND_COUNT * intensity), 15);
+    this.emit(x, y, count, CONFIG.PARTICLES.LAND_SPEED * intensity, '#ffeaa7', 'up');
+  }
+
+  update(dt) {
+    this.particles = this.particles.filter(p => p.update(dt));
+  }
+
+  draw(ctx) {
+    for (const p of this.particles) {
+      p.draw(ctx);
+    }
   }
 }
 
@@ -634,12 +738,28 @@ function generateLevel() {
 // ============================================================================
 class Game {
   constructor() {
+    // Error handling for DOM elements
     this.canvas = document.getElementById('game');
+    if (!this.canvas) {
+      throw new Error('Canvas element #game not found');
+    }
+
     this.renderer = new Renderer(this.canvas);
+    if (!this.renderer.ctx) {
+      throw new Error('Failed to get 2D rendering context');
+    }
+
     this.input = new InputSystem();
     this.camera = new Camera();
     this.tilemap = generateLevel();
     this.player = new Player(100, 800);
+    this.particles = new ParticleSystem();
+
+    // Inject camera into player (avoids global coupling)
+    this.player.setCamera(this.camera);
+
+    // Set up particle callbacks
+    this.player.onJump = (x, y) => this.particles.emitJump(x, y);
 
     this.camera.setBounds(0, 0, this.tilemap.width * CONFIG.TILE_SIZE, this.tilemap.height * CONFIG.TILE_SIZE);
     this.camera.position.set(this.player.position.x - CONFIG.CANVAS_WIDTH / 2, this.player.position.y - CONFIG.CANVAS_HEIGHT / 2);
@@ -650,23 +770,74 @@ class Game {
     this.fps = 0;
     this.fpsTime = 0;
 
+    // Pause state
+    this.paused = false;
+    this.pauseOverlay = document.getElementById('pause-overlay');
+
     this.ui = document.getElementById('ui');
+
+    // Responsive canvas resizing
+    this.setupResponsiveCanvas();
+  }
+
+  setupResponsiveCanvas() {
+    const resize = () => {
+      const windowRatio = window.innerWidth / window.innerHeight;
+      const gameRatio = CONFIG.CANVAS_WIDTH / CONFIG.CANVAS_HEIGHT;
+
+      if (windowRatio > gameRatio) {
+        this.canvas.style.height = '100vh';
+        this.canvas.style.width = 'auto';
+      } else {
+        this.canvas.style.width = '100vw';
+        this.canvas.style.height = 'auto';
+      }
+    };
+
+    window.addEventListener('resize', resize);
+    resize();
+  }
+
+  togglePause() {
+    this.paused = !this.paused;
+    if (this.pauseOverlay) {
+      this.pauseOverlay.style.display = this.paused ? 'flex' : 'none';
+    }
   }
 
   update(dt) {
     this.input.update();
+
+    // Handle pause toggle (works even when paused)
+    if (this.input.pausePressed()) {
+      this.togglePause();
+    }
+
+    // Skip game updates when paused
+    if (this.paused) return;
 
     if (this.input.resetPressed()) {
       this.player.reset();
       this.camera.addShake(10);
     }
 
-    // Landing shake
-    if (this.player.grounded && !this.player.wasGrounded && this.player.velocity.y >= 0) {
-      this.camera.addShake(Math.min(Math.abs(this.player.velocity.y) * 0.3, 8));
-    }
+    // Store velocity before update for landing detection
+    const prevVelY = this.player.velocity.y;
 
     this.player.update(this.input, this.tilemap, dt);
+
+    // Landing effects (shake + particles)
+    if (this.player.grounded && !this.player.wasGrounded && prevVelY > 0) {
+      const intensity = Math.min(prevVelY / 10, 1.5);
+      this.camera.addShake(Math.min(prevVelY * 0.3, 8));
+      this.particles.emitLand(
+        this.player.position.x + this.player.width / 2,
+        this.player.position.y + this.player.height,
+        intensity
+      );
+    }
+
+    this.particles.update(dt);
     this.camera.follow(this.player, this.player.facingRight, dt);
   }
 
@@ -675,20 +846,23 @@ class Game {
     this.renderer.drawParallaxBackground(this.camera);
     this.camera.apply(this.renderer.ctx);
     this.renderer.drawTilemap(this.tilemap, this.camera);
+    this.particles.draw(this.renderer.ctx);
     this.renderer.drawPlayer(this.player);
     this.camera.reset(this.renderer.ctx);
   }
 
   updateUI() {
+    if (!this.ui) return;
+
     const canJump = this.player.coyoteCounter > 0;
     this.ui.innerHTML = `
-      FPS: ${this.fps}<br>
+      FPS: ${this.fps}${this.paused ? ' <span style="color:#00F0FF">[PAUSED]</span>' : ''}<br>
       Pos: ${this.player.position.x.toFixed(1)}, ${this.player.position.y.toFixed(1)}<br>
       Vel: ${this.player.velocity.x.toFixed(2)}, ${this.player.velocity.y.toFixed(2)}<br>
       Grounded: ${this.player.grounded}<br>
       Coyote: ${this.player.coyoteCounter.toFixed(2)}<br>
       Jump Buffer: ${this.input.jumpBufferCounter}<br>
-      Space Key: ${this.input.keys['Space'] ? 'DOWN' : 'up'}<br>
+      Particles: ${this.particles.particles.length}<br>
       <span style="color:${canJump && this.input.jumpBufferCounter > 0 ? '#0f0' : '#f00'}">
         JUMP READY: ${canJump && this.input.jumpBufferCounter > 0 ? 'YES' : 'NO'}
       </span>
@@ -735,8 +909,20 @@ class Game {
 // ============================================================================
 // INITIALIZATION
 // ============================================================================
-const game = new Game();
-game.start();
+try {
+  const game = new Game();
+  game.start();
+  console.log('Game initialized successfully');
+} catch (error) {
+  console.error('Failed to initialize game:', error);
+  document.body.innerHTML = `
+    <div style="color:#f00;font:16px monospace;padding:20px;text-align:center">
+      <h2>Failed to start game</h2>
+      <p>${error.message}</p>
+      <p>Please check that your browser supports HTML5 Canvas.</p>
+    </div>
+  `;
+}
 </script>
 </body>
 </html>
